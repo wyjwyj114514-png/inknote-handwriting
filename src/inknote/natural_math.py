@@ -20,11 +20,13 @@ from fontTools.ttLib import TTFont
 from PIL import Image, ImageDraw, ImageFont
 
 from . import formula as ast  # noqa: E402
+from . import pen_strokes as _ps
 from .ink_paper import thicken_glyph_mask
 
 ASSETS_FONTS_DIR = Path(__file__).resolve().parent / "assets" / "fonts"
 NY_FONT_PATH = ASSETS_FONTS_DIR / "NothingYouCouldDo-Regular.ttf"
-CN_FONT_PATH = ASSETS_FONTS_DIR / "YShi-Written-SC.ttf"
+CN_FONT_PATH = ASSETS_FONTS_DIR / "JasonHandwriting8p.ttf"
+CN_FALLBACK_PATH = ASSETS_FONTS_DIR / "LongCang-Regular.ttf"
 # Optional OS-installed fallback font (not bundled)
 INKFREE_PATH = Path("C:/Windows/Fonts/Inkfree.ttf")
 
@@ -56,15 +58,22 @@ _FONT_PATHS = {
     "ny": NY_FONT_PATH,
     "if": INKFREE_PATH,
     "cn": CN_FONT_PATH,
+    "cn_fb": CN_FALLBACK_PATH,
 }
 
 
-def configure_fonts(cn_font: Optional[Path] = None, latin_font: Optional[Path] = None) -> None:
+def configure_fonts(
+    cn_font: Optional[Path] = None,
+    latin_font: Optional[Path] = None,
+    cn_fallback: Optional[Path] = None,
+) -> None:
     """Allow runtime override of default bundled fonts."""
     if latin_font is not None:
         _FONT_PATHS["ny"] = Path(latin_font).resolve()
     if cn_font is not None:
         _FONT_PATHS["cn"] = Path(cn_font).resolve()
+    if cn_fallback is not None:
+        _FONT_PATHS["cn_fb"] = Path(cn_fallback).resolve()
     _font_cmap.cache_clear()
     _master_glyph.cache_clear()
 
@@ -83,7 +92,7 @@ def _font_cmap(src: str) -> frozenset[int]:
 
 def _pick_glyph_source(ch: str) -> str:
     cp = ord(ch)
-    for src in ("ny", "if", "cn"):
+    for src in ("ny", "if", "cn", "cn_fb"):
         if cp in _font_cmap(src):
             return src
     raise ValueError(f"No handwriting glyph found for: {ch!r} (U+{cp:04X})")
@@ -340,7 +349,11 @@ class NaturalWriter:
             USED[("alpha", "hand_alpha")] += 1
             return self._hand_alpha(h)
         if key == "beta":
-            src_b = "if" if ord("β") in _font_cmap("if") else "cn"
+            cp_b = ord("β")
+            src_b = next((s for s in ("if", "cn", "cn_fb") if cp_b in _font_cmap(s)), None)
+            if src_b is None:
+                USED[("beta", "hand_pen")] += 1
+                return self._hand_pen_symbol("beta", h)
             USED[("beta", src_b)] += 1
             raw, top_u, bot_u = _master_glyph(src_b, "β")
             w_im, t_y, b_y = self._warp_bitmap(
@@ -379,6 +392,7 @@ class NaturalWriter:
             "sigma": "σ",
             "tau": "τ",
             "omega": "ω",
+            "zeta": "ζ",
             "lambda": "λ",
             "pi": "π",
             "theta": "θ",
@@ -390,7 +404,16 @@ class NaturalWriter:
         if len(ch) != 1:
             raise ValueError(f"未支持的数学符号: {key!r}")
 
-        src = _pick_glyph_source(ch)
+        try:
+            src = _pick_glyph_source(ch)
+        except ValueError:
+            if _ps.has_hand_symbol(key):
+                USED[(key, "hand_pen")] += 1
+                return self._hand_pen_symbol(key, h)
+            if _ps.has_hand_symbol(ch):
+                USED[(ch, "hand_pen")] += 1
+                return self._hand_pen_symbol(ch, h)
+            raise
         USED[(ch, src)] += 1
         raw, top_u, bot_u = _master_glyph(src, ch)
 
@@ -571,6 +594,22 @@ class NaturalWriter:
         if ch == "、":
             return Box([self._punct_dun(0.0, -0.21 * h + self.u(-0.03, 0.03) * h, h)])
         raise ValueError(f"未支持的手绘标点: {ch!r}")
+
+    def _hand_pen_symbol(self, sym_name: str, h: float) -> Box:
+        sym_img, sym_base = _ps.render_hand_symbol(
+            sym_name,
+            int(round(h * Z * 1.15)),
+            (255, 255, 255, 255),
+            rng=self.rng,
+            stroke_width=max(2.0, self.target_pen(h) * Z * 0.88),
+        )
+        arr = np.asarray(sym_img.getchannel("A"), dtype=np.uint8)
+        arr = _apply_paper_grain(arr, self.rng, strength=0.055)
+        crop, _lx, ty = _tight_alpha(arr, thresh=10)
+        top_y = -(sym_base - ty) / Z
+        bot_y = top_y + crop.shape[0] / Z
+        bw = crop.shape[1] / Z
+        return Box([(np.array([[0.0, top_y], [bw, bot_y]]), crop)])
 
     def _hand_alpha(self, h: float) -> Box:
         u = self.u
@@ -869,7 +908,7 @@ class NaturalWriter:
 
 
 class NaturalHandMath:
-    """兼容 handwriting-gen / SamePenNoteEngine 的公式渲染接口。"""
+    """Natural handwritten math formula rendering interface for InkNote."""
 
     def render_with_baseline(
         self,

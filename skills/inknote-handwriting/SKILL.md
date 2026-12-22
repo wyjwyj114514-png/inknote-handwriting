@@ -13,9 +13,17 @@ Use this skill when the user wants to render notes, problem sets, or lab summari
 ## Quick Setup
 
 ```bash
+pip install git+https://github.com/wyjwyj114514-png/inknote-handwriting.git
+# Or inside a cloned repo:
 pip install -e .
 inknote info
 ```
+
+## Strict Execution Rules for Agents
+
+- **Always invoke `inknote render` (or `from inknote import render_notes`) directly.** NEVER bypass InkNote by generating vector PDFs with ReportLab, WeasyPrint, HTML-to-PDF, Matplotlib, or PyMuPDF using system fonts (SimSun/SimHei/Microsoft YaHei/PingFang/Noto).
+- **Sanity-check the output size**: A 300 DPI `textured` handwritten PDF is typically **~1–2 MB per page**. If an output PDF is only ~100–200 KB, the pipeline was bypassed and produced a printed vector PDF — stop and re-run `inknote render`.
+- Always check `inknote audit <output.pdf>` and visually inspect rendered PNG previews before delivering to the user.
 
 ## Standard Workflow
 
@@ -33,10 +41,12 @@ inknote info
    inknote render -i report.txt -o out/report.pdf --profile lab
    ```
    Useful optional flags:
-   - `--cn-font /path/to/font.ttf` (override bundled SIL OFL `YShi-Written-SC.ttf`)
+   - `--style casual` (default `JasonHandwriting8p.ttf`) or `--style cursive` (`LongCang-Regular.ttf`)
+   - `--cn-font /path/to/font.ttf` (override bundled SIL OFL fonts)
    - `--paper-template /path/to/blank_paper.jpg` (composite onto a real scanned/photographed sheet)
+   - `--no-markdown` (disable automatic Markdown syntax cleanup for `#`, `**`, `- `, `$$...$$`)
    - `--keep-periods` (preserve original punctuation instead of casual solid dots `.`)
-   - `--thicken-radius 2.65` (tune 0.5–0.7mm stroke weight)
+   - `--thicken-radius 2.40` (override 0.5–0.7mm stroke weight)
 3. **Verify before delivery**:
    - Check JSON output: `warnings == []`, `orphan_line_starts == []`, `hollow_periods_remaining == 0`.
    - Run `inknote audit out/notes.pdf` to inspect ink darkness and stroke-width consistency across pages.

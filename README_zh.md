@@ -9,10 +9,11 @@
 ## 核心亮点
 
 - **物理级纸墨合成（`ink_paper.py`）**：合成 300 DPI 四尺度未涂布纸纹（纸浆云纹 + 各向异性短纤维 + 纸面微齿 + 微侧光浮雕 + 柔和光照渐变），叠加毛细纸纤维边缘渗墨、距离变换积墨与碳黑冷墨正片叠底。
-- **统一 0.5–0.7 mm 中性笔宽 + 窄缝保护**：亚像素椭圆加粗搭配背景间隙中心线保护，密笔画汉字与小下标加粗后依然通透不糊死。
-- **真人手写英数与公式（`natural_math.py`）**：采用 SIL OFL 1.1 真人手写体（`NothingYouCouldDo-Regular.ttf`）搭配自然单笔 `1`、变径压感分数线、根号与高括号；罕见 LaTeX 命令自动回退到同笔校准渲染器。
+- **统一 0.5–0.7 mm 中性笔宽 + 词组节奏**：亚像素椭圆加粗搭配背景间隙中心线保护，密笔画汉字与小下标加粗后依然通透不糊死；内置词组切分与自然微斜漂移，避免单字等距的印刷感。
+- **真实学生手写中文默认字体（`v0.2.0`）**：默认随仓搭载 `JasonHandwriting8p.ttf`（清松手写体 8p，日常中性笔风，`--style casual`）与 `LongCang-Regular.ttf`（龙藏体，行书连笔风，`--style cursive` 且作生僻字手写兜底），双字库联合覆盖 **GB2312 100%（6,763 / 6,763）**，绝不掉回印刷体系统字体。
+- **真人手写英数与公式（`natural_math.py`）**：采用 SIL OFL 1.1 真人手写体（`NothingYouCouldDo-Regular.ttf`）搭配自然单笔 `1`、变径压感分数线、根号与高括号；希腊字母与数学符号支持跨平台参数化笔顺兜底（`pen_strokes.py`），macOS / Linux 同样开箱即用。
 - **自适应有机括号 & 压感手绘标点**：括号根据内部内容（中文/小写字母/数字）自适应高度并微变；逗号、冒号、分号、实心点全部用变径压感笔触实时绘制，告别静态字体字模感。
-- **少用句号、直接用实心点**：默认自动清除机械的空心圆圈句号 `。`，算式行末/小标题/单句条末自然省略，仅在必要停顿处保留稀疏实心点 `.`。
+- **自动 Markdown 解析 & 少用句号直接用点**：自动处理 `#` 标题、`**加粗**`、`` `代码` ``、`- ` 列表、`>` 引用与 `$$...$$` 独立公式（可用 `--no-markdown` 关闭）；默认清除机械空心圆圈句号 `。`，算式行末/小标题/单句条末自然省略，仅在必要停顿处保留稀疏实心点 `.`。
 - **通用无校徽底板 & 自定义纸张**：内置 `homework`、`lab`、`lined`、`blank` 四种通用模板，也支持 `--paper-template` 接入自己拍摄的空白纸照片。
 - **内置 Agent Skill**：附带 `skills/inknote-handwriting/SKILL.md`，方便 Codex / Claude Code / Antigravity 一键安装调用。
 
@@ -31,6 +32,10 @@
 环境要求：Python 3.9+。
 
 ```bash
+# 一行命令直接从 GitHub 安装
+pip install git+https://github.com/wyjwyj114514-png/inknote-handwriting.git
+
+# 或克隆本地开发安装
 git clone https://github.com/wyjwyj114514-png/inknote-handwriting.git
 cd inknote-handwriting
 pip install -e .
@@ -40,13 +45,16 @@ inknote info
 ## 快速上手
 
 ```bash
-# 渲染示例为通用作业纸（默认 300 DPI 纸墨质感 + 自动少句号实心点）
+# 渲染示例为通用作业纸（默认 --style casual 真实中性笔 + 300 DPI 纸墨质感）
 inknote render -i examples/demo_notes.txt -o out/homework.pdf --profile homework
+
+# 切换内置行书连笔手写风格
+inknote render -i examples/demo_notes.txt -o out/cursive.pdf --profile homework --style cursive
 
 # 渲染为通用实验报告纸
 inknote render -i examples/demo_notes.txt -o out/lab.pdf --profile lab
 
-# 渲染为纯白未涂布纸
+# 渲染为纯白未涂布纸（或加 --mode flat 输出平坦暖纸底）
 inknote render -i examples/demo_notes.txt -o out/blank.pdf --profile blank
 
 # 替换为任意本地中文字体 / 自定义实拍空白纸底板
@@ -77,14 +85,15 @@ inknote merge out/part1.pdf out/part2.pdf -o out/merged.pdf --title "笔记合�
 
 - **代码**：MIT License（见 [LICENSE](LICENSE)）
 - **随仓字体**（`src/inknote/assets/fonts/`，详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)）：
-  - `YShi-Written-SC.ttf` — SIL Open Font License 1.1
-  - `NothingYouCouldDo-Regular.ttf` — SIL Open Font License 1.1
+  - `JasonHandwriting8p.ttf` — SIL Open Font License 1.1（默认 `--style casual`）
+  - `LongCang-Regular.ttf` — SIL Open Font License 1.1（`--style cursive` 及 GB2312 手写兜底）
+  - `NothingYouCouldDo-Regular.ttf` — SIL Open Font License 1.1（英数与数学运算符）
 
 如需其他手写风格，通过 `--cn-font` / `--latin-font` 传入任意本地 `.ttf` / `.otf` 即可。
 
 ## Agent Skill 安装
 
-将 `skills/inknote-handwriting/` 复制到你的 Agent 技能目录（如 `~/.agents/skills/` 或项目 `.agents/skills/`）即可直接触发使用。
+将 `skills/inknote-handwriting/` 复制到你的 Agent 技能目录（如 `~/.agents/skills/` 或项目 `.agents/skills/`）即可直接触发使用。注意：AI 必须实跑 `inknote render`（300 DPI 纸墨质感 PDF 单页通常约 **1–2 MB**；若生成的 PDF 只有 ~150 KB，说明绕开了 InkNote 退回了矢量/系统印刷字体）。
 
 ## 测试
 

@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 ASSETS_FONTS_DIR = Path(__file__).resolve().parent / "assets" / "fonts"
-DEFAULT_CN_FONT = ASSETS_FONTS_DIR / "YShi-Written-SC.ttf"
+DEFAULT_CN_FONT = ASSETS_FONTS_DIR / "JasonHandwriting8p.ttf"
 
 
 def load_printed_cn_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:

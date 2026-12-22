@@ -9,8 +9,14 @@ from fontTools.ttLib import TTFont
 from PIL import ImageFont
 
 ASSETS_FONTS_DIR = Path(__file__).resolve().parent / "assets" / "fonts"
-DEFAULT_CN_FONT = ASSETS_FONTS_DIR / "YShi-Written-SC.ttf"
+DEFAULT_CN_FONT = ASSETS_FONTS_DIR / "JasonHandwriting8p.ttf"
+FALLBACK_CN_FONT = ASSETS_FONTS_DIR / "LongCang-Regular.ttf"
 DEFAULT_LATIN_FONT = ASSETS_FONTS_DIR / "NothingYouCouldDo-Regular.ttf"
+
+FONT_STYLES: Dict[str, Tuple[Path, float]] = {
+    "casual": (DEFAULT_CN_FONT, 2.40),
+    "cursive": (FALLBACK_CN_FONT, 2.20),
+}
 
 
 def _os_fallback_fonts() -> List[str]:
@@ -49,6 +55,7 @@ class FontFallbackChain:
             candidates = [str(p) for p in font_paths]
         else:
             candidates = [str(DEFAULT_CN_FONT)]
+        candidates.extend([str(FALLBACK_CN_FONT), str(DEFAULT_CN_FONT)])
         candidates.extend(_os_fallback_fonts())
 
         seen = set()

@@ -12,32 +12,81 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
-import pymupdf as pdf
+try:
+    import pymupdf as pdf
+except ImportError:
+    import fitz as pdf
 from fontTools.ttLib import TTFont
 from PIL import Image, ImageDraw, ImageFont
 
+from . import engine as _eng_mod
 from . import formula as _fmod
 from . import natural_math as _nm
 from . import pen_strokes as _ps
 from .engine import NO_LINE_START, HandwritingEngine, PageConfig
 from .formula import FormulaRenderer
-from .hand_fonts import DEFAULT_CN_FONT, DEFAULT_LATIN_FONT
+from .hand_fonts import DEFAULT_CN_FONT, DEFAULT_LATIN_FONT, FALLBACK_CN_FONT, FONT_STYLES
 from .ink_paper import compose_ink_on_paper, synthesize_paper_page, thicken_glyph_mask
 from .templates import make_paper_template
 
 PRESET_SPEC: Dict[str, Any] = {
     "name": "inknote-textured-gelpen-0.5-0.7mm",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "style": "Everyday university notes: 0.5-0.7mm gel pen, 300 DPI paper/ink physics, natural math & variable-pressure punctuation",
     "default_mode": "textured",
+    "default_style": "casual",
     "pen_width_mm": "0.5-0.7mm",
     "paper_dpi": 300,
-    "cn_font": "YShi-Written-SC.ttf (SIL OFL 1.1, replaceable via --cn-font)",
+    "cn_font": "JasonHandwriting8p.ttf (SIL OFL 1.1, replaceable via --cn-font)",
+    "cn_fallback_font": "LongCang-Regular.ttf (SIL OFL 1.1, GB2312 100% combined)",
     "latin_font": "NothingYouCouldDo-Regular.ttf (SIL OFL 1.1)",
-    "cn_thicken_radius_240pt": 2.65,
+    "cn_thicken_radius_240pt": 2.40,
+    "styles": {
+        "casual": "JasonHandwriting8p.ttf (r=2.40, everyday gel-pen notes)",
+        "cursive": "LongCang-Regular.ttf (r=2.20, flowing handwritten script)",
+    },
     "punct_engine": "variable-pressure hand strokes (no hollow circle 。)",
     "casual_periods": True,
+    "parse_markdown": True,
 }
+
+DEFAULT_PHRASE_TERMS = (
+    "实验 目的 内容 原理 装置 步骤 现象 分析 结论 思考题 误差 数据 处理 计算 "
+    "温度 压力 流量 速度 直径 长度 面积 体积 密度 黏度 传热 流体 流动 截面 "
+    "增大 减小 降低 提高 变化 比较 观察 对比 影响 因此 主要 可以 形成 分布 "
+    "条件 实际 测量 拟合 斜率 线性 误差 曲线 关系 示意 上游 下游 中心 边界"
+).split()
+
+
+def make_phrase_tokenizer(extra_terms: Optional[Sequence[str]] = None):
+    """Group consecutive CJK characters into natural 2-char/term phrases for handwritten rhythm."""
+    vocab = sorted(set(DEFAULT_PHRASE_TERMS) | set(extra_terms or ()), key=lambda x: (-len(x), x))
+    pattern = re.compile("|".join(re.escape(w) for w in vocab) + "|.")
+    orig_tok = _eng_mod.tokenize_paragraph
+
+    def _phrased(line: str):
+        stream = list(orig_tok(line))
+        i = 0
+        while i < len(stream):
+            k, v = stream[i]
+            if k != "char" or not "\u4e00" <= v <= "\u9fff":
+                yield k, v
+                i += 1
+                continue
+            j = i + 1
+            while j < len(stream) and stream[j][0] == "char" and "\u4e00" <= stream[j][1] <= "\u9fff":
+                j += 1
+            parts = pattern.findall("".join(t[1] for t in stream[i:j]))
+            for a in range(len(parts)):
+                if not parts[a]:
+                    continue
+                if len(parts[a]) == 1 and a + 1 < len(parts) and len(parts[a + 1]) == 1:
+                    parts[a] += parts[a + 1]
+                    parts[a + 1] = ""
+                yield "word", parts[a]
+            i = j
+
+    return _phrased
 
 HAND_PUNCT = set("，。、；：.,;:")
 THICK_CN_PUNCT = set("？！《》“”·—")
@@ -101,10 +150,83 @@ class FallbackFormula(FormulaRenderer):
 
     def render_with_baseline(self, latex, target_height, ink_rgba, display=False, seed=None):
         install_formula_hooks()
+        latex = re.sub(r"\\(ge|le|ne)(?![a-zA-Z])", r"\\\1q", latex)
         tile, base = super().render_with_baseline(latex, target_height, ink_rgba, display=display, seed=seed)
         arr = np.asarray(tile, dtype=np.float32)
         arr[..., 3] = np.clip(np.power(arr[..., 3] / 255.0, 1.15) * 255.0 * 0.96, 0.0, 255.0)
         return Image.fromarray(arr.astype(np.uint8), mode="RGBA"), base
+
+
+def normalize_markdown_notes(text: str) -> str:
+    """Convert common Markdown syntax into clean InkNote plain/math markup without altering special tags."""
+    lines = text.splitlines()
+    out_lines: List[str] = []
+    in_display_math = False
+    math_buf: List[str] = []
+
+    def _is_special(s: str) -> bool:
+        return not s or s.startswith(("[META:", "[FIG:", "[EQ:", "|")) or s in ("[分页]", "[PAGEBREAK]")
+
+    def _unwrap_inline(line: str) -> str:
+        math_spans: List[str] = []
+
+        def _stash(m: re.Match) -> str:
+            math_spans.append(m.group(0))
+            return f"\x00M{len(math_spans) - 1}\x00"
+
+        work = re.sub(r"\$[^$]+\$", _stash, line)
+        work = re.sub(r"\*\*([^*]+?)\*\*", r"\1", work)
+        work = re.sub(r"__([^_]+?)__", r"\1", work)
+        work = re.sub(r"`([^`]+?)`", r"\1", work)
+        for mi, expr in enumerate(math_spans):
+            work = work.replace(f"\x00M{mi}\x00", expr)
+        return work
+
+    for ln in lines:
+        s = ln.strip()
+        if in_display_math:
+            if s.endswith("$$"):
+                tail = s[:-2].strip()
+                if tail:
+                    math_buf.append(tail)
+                latex = " ".join(x for x in math_buf if x).strip()
+                if latex:
+                    out_lines.append(f"[EQ: {latex}]")
+                math_buf = []
+                in_display_math = False
+            else:
+                math_buf.append(s)
+            continue
+
+        if _is_special(s):
+            out_lines.append(ln)
+            continue
+
+        m_single = re.match(r"^\$\$(.+?)\$\$\s*$", s)
+        if m_single:
+            out_lines.append(f"[EQ: {m_single.group(1).strip()}]")
+            continue
+
+        if s.startswith("$$"):
+            in_display_math = True
+            head = s[2:].strip()
+            math_buf = [head] if head else []
+            continue
+
+        work = ln
+        if re.match(r"^#{1,6}\s+", s):
+            work = re.sub(r"^(\s*)#{1,6}\s+", r"\1", work)
+        elif re.match(r"^>\s?", s):
+            work = re.sub(r"^(\s*)>\s?", r"\1", work)
+        elif re.match(r"^[-*+]\s+", s):
+            work = re.sub(r"^(\s*)[-*+]\s+", r"\1· ", work)
+
+        out_lines.append(_unwrap_inline(work))
+
+    if in_display_math and math_buf:
+        out_lines.append(f"[EQ: {' '.join(math_buf).strip()}]")
+
+    return "\n".join(out_lines)
 
 
 def normalize_casual_periods(text: str) -> str:
@@ -171,7 +293,7 @@ class TexturedSamePenEngine(HandwritingEngine):
         cfg: PageConfig,
         render_scale: int = 3,
         page_line_heights: Optional[Tuple[int, ...]] = None,
-        cn_thicken_radius: float = 2.65,
+        cn_thicken_radius: float = 2.40,
     ):
         self.render_scale = max(1, int(render_scale))
         self.cn_thicken_radius = float(cn_thicken_radius)
@@ -180,10 +302,11 @@ class TexturedSamePenEngine(HandwritingEngine):
         super().__init__(cfg)
         self.cn_font_path = str(Path(cfg.cn_font).resolve()) if cfg.cn_font else str(DEFAULT_CN_FONT)
         self.latin_font_path = str(Path(cfg.latin_font).resolve()) if cfg.latin_font else str(DEFAULT_LATIN_FONT)
-        _nm.configure_fonts(Path(self.cn_font_path), Path(self.latin_font_path))
+        _nm.configure_fonts(Path(self.cn_font_path), Path(self.latin_font_path), FALLBACK_CN_FONT)
 
         self.formula = _nm.NaturalHandMath()
         self._fallback_formula = FallbackFormula(style="handwritten", fonts=self.fonts, personal_style=False)
+        self._phrased = make_phrase_tokenizer()
         self.hand = random.Random(cfg.seed + 724)
         self.layout = random.Random(cfg.seed * 31)
         self.nums = random.Random(cfg.seed + 3618)
@@ -192,6 +315,12 @@ class TexturedSamePenEngine(HandwritingEngine):
         self.hanging = 0.0
         self.item_starts: List[Tuple[int, int, int, int]] = []
         self.indent_walk = 0.0
+        self._phrase_remain = 1
+        self._phrase_scale = 1.0
+        self._phrase_lift = 0.0
+        self._phrase_pressure = 0.95
+        self._slope_drift = 0.0
+        self._para_left_drift = 0.0
         self._run_writer = None
         self._run_last_x: float = -1e9
         self._run_last_y: float = -1e9
@@ -204,15 +333,22 @@ class TexturedSamePenEngine(HandwritingEngine):
         if self.page_line_heights:
             idx = min(len(self.pages), len(self.page_line_heights) - 1)
             self.cfg.line_height = self.page_line_heights[idx]
+        self._para_left_drift = 0.0
         super()._new_page()
         if self.cfg.paper_style == "lab" and len(self.pages) == 1:
             self._y = 490.0 * self.render_scale
             self._reset_line_x()
 
     def _reset_line_x(self, indent: float = 0.0) -> None:
+        S = self.render_scale
+        self._para_left_drift = max(-16.0 * S, min(16.0 * S, self._para_left_drift * 0.72 + self.rng.uniform(-7.0 * S, 7.0 * S)))
         super()._reset_line_x(indent)
+        if not indent:
+            self._x = max(self.cfg.left_margin - 20.0 * S, self._x + self._para_left_drift * 0.45)
         if self.hanging and not indent:
             self._x = self.hanging + self.layout.uniform(-7, 9)
+        self._line_slope = max(-0.0065, min(0.0045, 0.64 * self._slope_drift + self.hand.uniform(-0.0032, 0.0030)))
+        self._slope_drift = self._line_slope
 
     def _fill_lab_meta(self) -> None:
         self._scaling_meta = True
@@ -271,8 +407,8 @@ class TexturedSamePenEngine(HandwritingEngine):
         super()._render_cell_content_at(text, x, baseline_y, size)
 
     @lru_cache(maxsize=512)
-    def _master(self, ch: str):
-        font = _load_font(self.cn_font_path, 240)
+    def _render_master_glyph(self, font_path: str, ch: str):
+        font = _load_font(font_path, 240)
         mask = Image.new("L", (440, 440), 0)
         ImageDraw.Draw(mask).text((96, 96), ch, font=font, fill=255)
         arr = np.asarray(mask, dtype=np.uint8)
@@ -287,6 +423,9 @@ class TexturedSamePenEngine(HandwritingEngine):
             return im.crop((0, 0, 12, 12)), 0.0
         l, t, r, b = bb
         return im.crop((l, t, r, b)), (t + b) / 4 - 48
+
+    def _master(self, ch: str):
+        return self._render_master_glyph(self.fonts.pick_path(ch), ch)
 
     def _cn_glyph(self, ch: str) -> Tuple[Image.Image, float]:
         proto, cy = self._master(ch)
@@ -305,8 +444,8 @@ class TexturedSamePenEngine(HandwritingEngine):
         return (shape.crop(bb) if bb else shape), cy
 
     @lru_cache(maxsize=128)
-    def _punct_master(self, ch: str):
-        font = _load_font(self.cn_font_path, 120)
+    def _render_punct_master(self, font_path: str, ch: str):
+        font = _load_font(font_path, 120)
         mask = Image.new("L", (220, 220), 0)
         ImageDraw.Draw(mask).text((48, 48), ch, font=font, fill=255)
         arr = np.asarray(mask, dtype=np.uint8)
@@ -321,6 +460,9 @@ class TexturedSamePenEngine(HandwritingEngine):
         if not bb:
             return None
         return im.crop(bb), bb
+
+    def _punct_master(self, ch: str):
+        return self._render_punct_master(self.fonts.pick_path(ch), ch)
 
     def _begin_line(self, ch: str) -> None:
         if not self._line_started:
@@ -372,9 +514,10 @@ class TexturedSamePenEngine(HandwritingEngine):
         self._paren_stack = []
 
         S = self.render_scale
+        u = self.hand.uniform
         numbered = re.match(r"^(\d+)\.", line)
         self.hanging = 0.0
-        for i, pair in enumerate(super()._tokens_for_line(line)):
+        for i, (k, v) in enumerate(self._phrased(line)):
             if i == 0 and numbered:
                 n = int(numbered[1])
                 if n == 1:
@@ -384,7 +527,11 @@ class TexturedSamePenEngine(HandwritingEngine):
                 self._y += self.pen.uniform(-4, 4) * S
                 self.hanging = self._x + 43 * S
                 self.item_starts.append((len(self.pages), n, round(self._x), round(self._y)))
-            yield pair
+            self._phrase_remain = len(v) if k == "word" else 1
+            self._phrase_scale = u(0.958, 1.042)
+            self._phrase_lift = u(-1.55, 1.55) * (S / 3.0)
+            self._phrase_pressure = u(0.912, 0.988)
+            yield k, v
 
     def _render_hand_paren(self, ch: str, size: float, dy: float = 0.0, ink_override=None):
         at_line_start = not self._line_started
@@ -479,19 +626,20 @@ class TexturedSamePenEngine(HandwritingEngine):
             return px, py, px + w, py + h
 
         u = self.hand.uniform
-        mag = min((size / 120.0) * 0.936 * u(0.958, 1.042), 0.96 * size / max(shape.size))
+        mag = min((size / 120.0) * 0.936 * self._phrase_scale * u(0.985, 1.015), 0.96 * size / max(shape.size))
         w, h = max(1, round(shape.width * mag)), max(1, round(shape.height * mag))
         out = Image.new("RGBA", (w, h), col)
-        out.putalpha(soft_cn_alpha(shape.resize((w, h), Image.Resampling.LANCZOS), u(0.912, 0.988), gamma=0.93))
+        out.putalpha(soft_cn_alpha(shape.resize((w, h), Image.Resampling.LANCZOS), self._phrase_pressure * u(0.97, 1.02), gamma=0.93))
         dx = self._x - self.cfg.left_margin
         self._line_drift = min(4.0, max(-4.0, 0.76 * self._line_drift + u(-1.25, 1.25)))
         wave = 2.4 * math.sin(dx / 260.0 + self._line_wave_phase) + self._line_drift + dx * self._line_slope
-        center = self._y - size * 0.52 + wave + u(-1.55, 1.55) + dy
+        center = self._y - size * 0.52 + wave + self._phrase_lift + u(-1.1, 1.1) + dy
         py = round(center - h * 0.5 + max(-1.6, min(1.6, (cy - 68.0) * mag)))
         pad = max(0.0, (size * 0.68 - w) * 0.30)
         px = round(self._x + pad)
         self._canvas.alpha_composite(out, (px, py))
-        gap = u(2.35, 4.6) * (self.render_scale / 3.0)
+        gap = (u(2.1, 3.6) if self._phrase_remain > 1 else u(4.0, 6.2)) * (self.render_scale / 3.0)
+        self._phrase_remain -= 1
         self._x = px + w + gap + pad
         self.stats["rendered_chars"] += 1
         self.stats["max_x"] = max(float(self.stats["max_x"]), self._x)
@@ -510,6 +658,23 @@ class TexturedSamePenEngine(HandwritingEngine):
             return self._render_cn_char(ch, size, dy, ink_override)
         if not (ch.isascii() and (ch.isalnum() or ch == "-")):
             self._run_last_ch = ""
+            if _ps.has_hand_symbol(ch):
+                self._begin_line(ch)
+                col = ink_override or self.cfg.ink_rgb
+                tile, base_y = _ps.render_hand_symbol(
+                    ch,
+                    int(round(size * 0.90)),
+                    (*col, 232),
+                    rng=self.rng,
+                    stroke_width=max(2.0, 1.55 * self.render_scale),
+                )
+                px = round(self._x + size * 0.04)
+                py = round(self._baseline_y(size) + dy - base_y)
+                self._canvas.alpha_composite(tile, (px, py))
+                self._x = px + tile.width + size * 0.06
+                self.stats["rendered_chars"] += 1
+                self.stats["max_x"] = max(float(self.stats["max_x"]), self._x)
+                return px, py, px + tile.width, py + tile.height
             return super()._render_char(ch, size, dy, ink_override)
 
         self._begin_line(ch)
@@ -688,11 +853,46 @@ def measure_ink_metrics(rgb_crop: np.ndarray) -> Dict[str, float]:
     }
 
 
+def compose_flat_pages(
+    ink_pages: Sequence[Image.Image],
+    profile: str = "homework",
+    paper_template: Optional[Path] = None,
+    paper_cont_template: Optional[Path] = None,
+    out_size: Tuple[int, int] = (2480, 3508),
+) -> List[Image.Image]:
+    """Composite 3x transparent ink layers onto clean flat warm paper with properly scaled headers."""
+    out_w, out_h = out_size
+    warm = np.array([248.0, 245.0, 238.0], dtype=np.float32)
+    out: List[Image.Image] = []
+    for idx, ink in enumerate(ink_pages, start=1):
+        tpl_path = paper_template if idx == 1 else (paper_cont_template or paper_template)
+        if tpl_path is not None:
+            tpl_bgr = cv2.imdecode(np.fromfile(str(tpl_path), dtype=np.uint8), cv2.IMREAD_COLOR)
+            if tpl_bgr is None:
+                raise FileNotFoundError(f"Cannot read paper template: {tpl_path}")
+        else:
+            tpl_bgr = make_paper_template(profile, page_num=idx)
+
+        if tpl_bgr is not None:
+            tpl_rgb = cv2.cvtColor(tpl_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+            paper_arr = np.clip(tpl_rgb * warm[None, None, :], 0.0, 255.0).astype(np.uint8)
+            paper_arr = cv2.resize(paper_arr, (out_w, out_h), interpolation=cv2.INTER_CUBIC)
+            paper = Image.fromarray(paper_arr, mode="RGB").convert("RGBA")
+        else:
+            paper = Image.new("RGBA", (out_w, out_h), (248, 245, 238, 255))
+
+        ink_resized = ink.convert("RGBA").resize((out_w, out_h), Image.Resampling.LANCZOS)
+        paper.alpha_composite(ink_resized)
+        out.append(paper.convert("RGB"))
+    return out
+
+
 def render_notes(
     input_txt: Path,
     out_pdf: Path,
     profile: str = "homework",
     mode: str = "textured",
+    style: str = "casual",
     line_heights: Optional[Tuple[int, ...]] = None,
     seed: int = 2026,
     fig_dir: Optional[Path] = None,
@@ -701,12 +901,25 @@ def render_notes(
     paper_template: Optional[Path] = None,
     paper_cont_template: Optional[Path] = None,
     casual_periods: bool = True,
-    cn_thicken_radius: float = 2.65,
+    parse_markdown: bool = True,
+    cn_thicken_radius: Optional[float] = None,
 ) -> Dict[str, Any]:
     input_txt = Path(input_txt)
     raw = input_txt.read_text("utf-8-sig").strip()
+    if parse_markdown:
+        raw = normalize_markdown_notes(raw)
     if casual_periods:
         raw = normalize_casual_periods(raw)
+
+    if cn_font is None:
+        if style not in FONT_STYLES:
+            raise ValueError(f"Unknown style {style!r}; expected one of {tuple(FONT_STYLES)}")
+        default_font, default_rad = FONT_STYLES[style]
+        resolved_cn_font: Optional[Path] = default_font
+        resolved_rad = default_rad if cn_thicken_radius is None else float(cn_thicken_radius)
+    else:
+        resolved_cn_font = Path(cn_font)
+        resolved_rad = 2.40 if cn_thicken_radius is None else float(cn_thicken_radius)
 
     S = 3
     lh0 = line_heights[0] if line_heights else (67 if profile == "homework" else 60)
@@ -717,10 +930,10 @@ def render_notes(
         "blank": PageConfig.blank,
     }[profile]
     cfg = cfg_factory(
-        ink_only=(mode == "textured"),
+        ink_only=True,
         seed=seed,
         line_height=lh0,
-        cn_font=str(cn_font) if cn_font else None,
+        cn_font=str(resolved_cn_font) if resolved_cn_font else None,
         latin_font=str(latin_font) if latin_font else None,
     )
     for key in (
@@ -737,11 +950,13 @@ def render_notes(
     cfg.char_spacing_range = (-0.6 * S, 1.25 * S)
     scaled_lhs = tuple(h * S for h in line_heights) if line_heights else None
 
-    eng = TexturedSamePenEngine(cfg, render_scale=S, page_line_heights=scaled_lhs, cn_thicken_radius=cn_thicken_radius)
-    cn_cmap = eng.fonts.cmaps.get(eng.cn_font_path, set())
-    missing_cn = sorted({c for c in re.findall(r"[\u4e00-\u9fff]", raw) if ord(c) not in cn_cmap})
+    eng = TexturedSamePenEngine(cfg, render_scale=S, page_line_heights=scaled_lhs, cn_thicken_radius=resolved_rad)
+    bundled_cmap = set(eng.fonts.cmaps.get(eng.cn_font_path, set())) | set(
+        eng.fonts.cmaps.get(str(FALLBACK_CN_FONT), set())
+    )
+    missing_cn = sorted({c for c in re.findall(r"[\u4e00-\u9fff]", raw) if ord(c) not in bundled_cmap})
     if missing_cn:
-        eng.warnings.append(f"CN font missing {len(missing_cn)} glyph(s), using fallback: {''.join(missing_cn[:15])}")
+        eng.warnings.append(f"Handwritten fonts missing {len(missing_cn)} glyph(s), using fallback: {''.join(missing_cn[:15])}")
 
     base_dir = str(fig_dir) if fig_dir else str(input_txt.parent)
     pages = eng.render_text(raw, base_dir=base_dir)
@@ -762,7 +977,12 @@ def render_notes(
             paper_cont_template=paper_cont_template,
         )
     else:
-        out_imgs = [im.resize((2480, 3508), Image.Resampling.LANCZOS) for im in pages]
+        out_imgs = compose_flat_pages(
+            pages,
+            profile=profile,
+            paper_template=paper_template,
+            paper_cont_template=paper_cont_template,
+        )
 
     save_images_pdf(out_imgs, out_pdf, title, author)
 
@@ -772,6 +992,8 @@ def render_notes(
         "output": str(out_pdf),
         "profile": profile,
         "mode": mode,
+        "style": style,
+        "cn_font": Path(eng.cn_font_path).name,
         "pages": len(pages),
         "bytes": Path(out_pdf).stat().st_size,
         "warnings": list(eng.warnings),

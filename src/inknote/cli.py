@@ -6,9 +6,12 @@ import json
 from pathlib import Path
 
 import numpy as np
-import pymupdf as pdf
+try:
+    import pymupdf as pdf
+except ImportError:
+    import fitz as pdf
 
-from .hand_fonts import DEFAULT_CN_FONT, DEFAULT_LATIN_FONT
+from .hand_fonts import DEFAULT_CN_FONT, DEFAULT_LATIN_FONT, FALLBACK_CN_FONT, FONT_STYLES
 from .preset import PRESET_SPEC, measure_ink_metrics, merge_pdfs_with_toc, render_notes
 
 
@@ -26,6 +29,7 @@ def main(argv=None) -> None:
     p_ren.add_argument("-o", "--output", required=True, help="Output PDF path")
     p_ren.add_argument("--profile", choices=("homework", "lab", "lined", "blank"), default="homework")
     p_ren.add_argument("--mode", choices=("textured", "flat"), default="textured")
+    p_ren.add_argument("--style", choices=("casual", "cursive"), default="casual", help="Built-in Chinese handwriting style")
     p_ren.add_argument("--cn-font", default="", help="Optional custom Chinese TTF/OTF font path")
     p_ren.add_argument("--latin-font", default="", help="Optional custom Latin/digit TTF/OTF font path")
     p_ren.add_argument("--paper-template", default="", help="Optional custom blank paper photo/template image")
@@ -33,8 +37,9 @@ def main(argv=None) -> None:
     p_ren.add_argument("--line-heights", default="", help="Comma-separated per-page line heights (e.g. 64,66)")
     p_ren.add_argument("--seed", type=int, default=2026)
     p_ren.add_argument("--fig-dir", default="", help="Figure root directory (defaults to input parent)")
-    p_ren.add_argument("--thicken-radius", type=float, default=2.65, help="240pt glyph thickening radius")
+    p_ren.add_argument("--thicken-radius", type=float, default=None, help="Override 240pt glyph thickening radius")
     p_ren.add_argument("--keep-periods", action="store_true", help="Disable casual period normalization")
+    p_ren.add_argument("--no-markdown", action="store_true", help="Disable automatic Markdown syntax normalization")
 
     p_mrg = sub.add_parser("merge", help="Merge multiple PDFs with bookmarks and pixel-hash verification.")
     p_mrg.add_argument("inputs", nargs="+", help="Input PDF files")
@@ -51,9 +56,12 @@ def main(argv=None) -> None:
         info["fonts"] = {
             "cn_font": str(DEFAULT_CN_FONT),
             "cn_font_exists": DEFAULT_CN_FONT.is_file(),
+            "cn_fallback_font": str(FALLBACK_CN_FONT),
+            "cn_fallback_font_exists": FALLBACK_CN_FONT.is_file(),
             "latin_font": str(DEFAULT_LATIN_FONT),
             "latin_font_exists": DEFAULT_LATIN_FONT.is_file(),
         }
+        info["styles"] = {k: {"font": p.name, "thicken_radius": r} for k, (p, r) in FONT_STYLES.items()}
         print(json.dumps(info, ensure_ascii=False, indent=2))
         return
 
@@ -64,6 +72,7 @@ def main(argv=None) -> None:
             Path(args.output),
             profile=args.profile,
             mode=args.mode,
+            style=args.style,
             line_heights=lh,
             seed=args.seed,
             fig_dir=Path(args.fig_dir) if args.fig_dir else None,
@@ -72,6 +81,7 @@ def main(argv=None) -> None:
             paper_template=Path(args.paper_template) if args.paper_template else None,
             paper_cont_template=Path(args.paper_cont_template) if args.paper_cont_template else None,
             casual_periods=not args.keep_periods,
+            parse_markdown=not args.no_markdown,
             cn_thicken_radius=args.thicken_radius,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
